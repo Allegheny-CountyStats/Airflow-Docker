@@ -26,8 +26,27 @@ SOURCE and TARGET accept only letters, digits and underscores (`schema.name`), a
 
 The log shows step names, row counts and durations. It never shows row data, connection values or the PRE_SQL text (each batch is identified by a short hash). The script exits 1 on any failure.
 
+## Run-time values in PRE_SQL
+The script runs PRE_SQL exactly as it receives it, with no placeholder substitution. There are two ways to make it change from run to run:
+
+* **Airflow Jinja (values that depend on the run):** DockerOperator renders `environment` with Jinja when the task starts. Template values in PRE_SQL, including SQL loaded with `read_sql()`, are filled in for each run and follow its logical date, so backfills and reruns get the right values:
+  ```
+  'PRE_SQL': """
+  SELECT * INTO #stage
+  FROM Reporting.Sample_V
+  WHERE PayDate >= '{{ data_interval_start | ds }}'
+    AND FiscalYear = {{ logical_date.year }};
+  """,
+  'SOURCE': '#stage',
+  ```
+* **T-SQL variables (values the server can work out):** `DECLARE @fy int = YEAR(DATEADD(month, 6, GETDATE()));`. For object names that change, use dynamic SQL with `QUOTENAME()` and `sp_executesql`.
+
+Things to watch:
+* Any `{{ }}`, `{% %}` or `{# #}` in PRE_SQL is rendered as Jinja. SQL that needs those characters literally must escape them, for example `{{ '{{' }}`, or wrap the block in `{% raw %}...{% endraw %}`.
+* Avoid Python `.format()` on PRE_SQL in the DAG. It runs when the scheduler parses the DAG file, not when the task runs, so `datetime.now()` gives the parse time and is wrong for backfills. It also requires doubling every `{` and `}` in the SQL, which clashes with Jinja.
+* Jinja inserts values as plain text. Use only Airflow-provided values (dates, params set in DAG code), never free-text user input.
+
 ## Notes
-* DockerOperator renders `environment` with Jinja, so PRE_SQL must not contain `{{` or `{%`.
 * PRE_SQL runs with the Airflow login's rights. Set it only from DAG code.
 * Identity columns are loaded with `SET IDENTITY_INSERT`. `rowversion`/`timestamp` columns in SOURCE aren't supported.
 * `truncate` fails if TARGET is referenced by a foreign key or a schema-bound view.
