@@ -4,11 +4,15 @@ All work runs inside SQL Server (SELECT INTO / INSERT ... SELECT), so no rows
 pass through the container. Optional PRE_SQL runs first on the same session.
 See README.md for the environment variables.
 """
+# Keeps annotations as strings, so pyodbc.Cursor etc. aren't looked up at import (tests stub pyodbc)
+from __future__ import annotations
+
 import hashlib
 import os
 import re
 import sys
 import time
+from typing import Mapping, Optional, TypedDict
 
 import pyodbc
 
@@ -25,11 +29,32 @@ class ConfigError(Exception):
     pass
 
 
-def log(message):
+class NameRef(TypedDict):
+    """A validated SOURCE/TARGET name, pre-rendered for each place it is used."""
+    sql: str  # quoted name for statements: [db].[schema].[name], [schema].[name] or #temp
+    lookup: str  # argument for OBJECT_ID()
+    catalog: str  # sys.columns of the object's database
+    prefix: str  # "[db]." or ""
+    database: str  # database name, WH_DB when not given
+    schema: Optional[str]  # None for #temp
+    name: str
+
+
+class Config(TypedDict):
+    source: NameRef
+    target: NameRef
+    pre_sql: str
+    pre_sql_transaction: bool
+    target_mode: str
+    columnstore: bool
+    timeout: int
+
+
+def log(message: str) -> None:
     print(message, flush=True)
 
 
-def parse_bool(env, var, default):
+def parse_bool(env: Mapping[str, str], var: str, default: bool) -> bool:
     value = env.get(var, "").strip().lower()
     if value == "":
         return default
@@ -40,11 +65,11 @@ def parse_bool(env, var, default):
     raise ConfigError(f"{var} must be true or false")
 
 
-def parse_name(env, var, allow_temp=False):
+def parse_name(env: Mapping[str, str], var: str, allow_temp: bool = False) -> NameRef:
     value = env.get(var, "").strip()
     if allow_temp and TEMP_RE.match(value):
-        return {"sql": value, "lookup": f"tempdb..{value}", "catalog": "tempdb.sys.columns",
-                "prefix": "", "database": "tempdb", "schema": None, "name": value}
+        return NameRef(sql=value, lookup=f"tempdb..{value}", catalog="tempdb.sys.columns",
+                       prefix="", database="tempdb", schema=None, name=value)
     match = NAME_RE.match(value)
     if not match:
         allowed = "[database.]schema.name or #temp" if allow_temp else "[database.]schema.name"
@@ -52,11 +77,11 @@ def parse_name(env, var, allow_temp=False):
     database, schema, name = match.groups()
     prefix = f"[{database}]." if database else ""
     sql = f"{prefix}[{schema}].[{name}]"
-    return {"sql": sql, "lookup": sql, "catalog": f"{prefix}sys.columns",
-            "prefix": prefix, "database": database or env["WH_DB"], "schema": schema, "name": name}
+    return NameRef(sql=sql, lookup=sql, catalog=f"{prefix}sys.columns",
+                   prefix=prefix, database=database or env["WH_DB"], schema=schema, name=name)
 
 
-def parse_config(env):
+def parse_config(env: Mapping[str, str]) -> Config:
     missing = [v for v in ("WH_HOST", "WH_DB", "WH_USER", "WH_PASS", "SOURCE", "TARGET") if not env.get(v)]
     if missing:
         raise ConfigError(f"missing required variables: {', '.join(missing)}")
@@ -65,9 +90,10 @@ def parse_config(env):
     target = parse_name(env, "TARGET")
     if len(target["name"]) > MAX_TARGET_NAME:
         raise ConfigError(f"TARGET table name must be at most {MAX_TARGET_NAME} characters")
+
     # Compare with the connection's database filled in, so Reporting.X and DataWarehouse.Reporting.X match
-    def identity(ref):
-        return tuple(str(ref[part]).lower() for part in ("database", "schema", "name"))
+    def identity(ref: NameRef) -> tuple:
+        return ref["database"].lower(), str(ref["schema"]).lower(), ref["name"].lower()
 
     if identity(source) == identity(target):
         raise ConfigError("SOURCE and TARGET must be different objects")
@@ -80,23 +106,23 @@ def parse_config(env):
     if not timeout.isdigit():
         raise ConfigError("QUERY_TIMEOUT must be a whole number of seconds")
 
-    return {
-        "source": source,
-        "target": target,
-        "pre_sql": env.get("PRE_SQL", ""),
-        "pre_sql_transaction": parse_bool(env, "PRE_SQL_TRANSACTION", True),
-        "target_mode": target_mode,
-        "columnstore": parse_bool(env, "COLUMNSTORE", True),
-        "timeout": int(timeout),
-    }
+    return Config(
+        source=source,
+        target=target,
+        pre_sql=env.get("PRE_SQL", ""),
+        pre_sql_transaction=parse_bool(env, "PRE_SQL_TRANSACTION", True),
+        target_mode=target_mode,
+        columnstore=parse_bool(env, "COLUMNSTORE", True),
+        timeout=int(timeout),
+    )
 
 
-def odbc_value(value):
+def odbc_value(value: str) -> str:
     # Braces let values hold ; and = ; a closing brace is escaped by doubling it
     return "{" + value.replace("}", "}}") + "}"
 
 
-def connection_string(env):
+def connection_string(env: Mapping[str, str]) -> str:
     return (
         "DRIVER={ODBC Driver 17 for SQL Server};"
         f"SERVER={odbc_value(env['WH_HOST'])};"
@@ -106,7 +132,7 @@ def connection_string(env):
     )
 
 
-def redact(message, env):
+def redact(message: str, env: Mapping[str, str]) -> str:
     for var in ("WH_PASS", "WH_HOST", "WH_USER", "WH_DB"):
         value = env.get(var)
         if value:
@@ -114,15 +140,15 @@ def redact(message, env):
     return message
 
 
-def quote(column):
+def quote(column: str) -> str:
     return "[" + column.replace("]", "]]") + "]"
 
 
-def split_batches(sql):
+def split_batches(sql: str) -> list[str]:
     return [batch for batch in GO_RE.split(sql) if batch.strip()]
 
 
-def run_step(cursor, label, sql, *params):
+def run_step(cursor: pyodbc.Cursor, label: str, sql: str, *params: str) -> None:
     start = time.monotonic()
     cursor.execute(sql, *params)
     rowcount = cursor.rowcount
@@ -132,15 +158,16 @@ def run_step(cursor, label, sql, *params):
     log(f"{label}: {rowcount if rowcount is not None and rowcount >= 0 else '-'} rows, {time.monotonic() - start:.1f}s")
 
 
-def object_exists(cursor, lookup, object_type=None):
+def object_exists(cursor: pyodbc.Cursor, lookup: str, object_type: Optional[str] = None) -> bool:
     if object_type:
         cursor.execute("SELECT OBJECT_ID(?, ?)", lookup, object_type)
     else:
         cursor.execute("SELECT OBJECT_ID(?)", lookup)
-    return cursor.fetchone()[0] is not None
+    row = cursor.fetchone()
+    return row is not None and row[0] is not None
 
 
-def columns(cursor, ref):
+def columns(cursor: pyodbc.Cursor, ref: NameRef) -> list[tuple[str, bool]]:
     cursor.execute(
         f"SELECT name, is_identity FROM {ref['catalog']} WHERE object_id = OBJECT_ID(?) ORDER BY column_id",
         ref["lookup"],
@@ -148,7 +175,7 @@ def columns(cursor, ref):
     return [(row[0], bool(row[1])) for row in cursor.fetchall()]
 
 
-def insert_sql(target_sql, target_columns, source_sql):
+def insert_sql(target_sql: str, target_columns: list[tuple[str, bool]], source_sql: str) -> str:
     # Named column lists on both sides, so column order never shifts data
     names = ", ".join(quote(name) for name, _ in target_columns)
     sql = f"INSERT INTO {target_sql} WITH (TABLOCK) ({names}) SELECT {names} FROM {source_sql};"
@@ -157,7 +184,7 @@ def insert_sql(target_sql, target_columns, source_sql):
     return sql
 
 
-def run_pre_sql(conn, cursor, config):
+def run_pre_sql(conn: pyodbc.Connection, cursor: pyodbc.Cursor, config: Config) -> None:
     batches = split_batches(config["pre_sql"])
     log(f"PRE_SQL: {len(batches)} batch(es), {'one transaction' if config['pre_sql_transaction'] else 'commit per batch'}")
     for number, batch in enumerate(batches, start=1):
@@ -168,13 +195,14 @@ def run_pre_sql(conn, cursor, config):
     conn.commit()
 
 
-def load_drop(conn, cursor, config):
+def load_drop(conn: pyodbc.Connection, cursor: pyodbc.Cursor, config: Config) -> None:
     source_sql = config["source"]["sql"]
     target = config["target"]
     new_name = f"{target['name']}_new"
     new_local = f"[{target['schema']}].[{new_name}]"
     new_sql = f"{target['prefix']}{new_local}"
-    new_ref = {"lookup": new_sql, "catalog": target["catalog"]}
+    new_ref = NameRef(sql=new_sql, lookup=new_sql, catalog=target["catalog"], prefix=target["prefix"],
+                      database=target["database"], schema=target["schema"], name=new_name)
 
     run_step(cursor, "drop leftover _new", f"DROP TABLE IF EXISTS {new_sql};")
     conn.commit()
@@ -197,7 +225,7 @@ def load_drop(conn, cursor, config):
     conn.commit()
 
 
-def load_truncate(conn, cursor, config):
+def load_truncate(conn: pyodbc.Connection, cursor: pyodbc.Cursor, config: Config) -> None:
     source = config["source"]
     target = config["target"]
     if config["columnstore"]:
@@ -220,7 +248,7 @@ def load_truncate(conn, cursor, config):
     conn.commit()
 
 
-def main(env):
+def main(env: Mapping[str, str]) -> int:
     try:
         config = parse_config(env)
     except ConfigError as error:
@@ -249,7 +277,8 @@ def main(env):
             load_drop(conn, cursor, config)
 
         cursor.execute(f"SELECT COUNT_BIG(*) FROM {config['target']['sql']};")
-        log(f"Done: target holds {cursor.fetchone()[0]} rows")
+        row = cursor.fetchone()
+        log(f"Done: target holds {row[0] if row else '?'} rows")
         return 0
     except Exception as error:
         if conn is not None:

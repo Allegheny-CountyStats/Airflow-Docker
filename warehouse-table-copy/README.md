@@ -50,6 +50,7 @@ The script runs PRE_SQL exactly as it receives it, with no placeholder substitut
 * **T-SQL variables (values the server can work out):** `DECLARE @fy int = YEAR(DATEADD(month, 6, GETDATE()));`. For object names that change, use dynamic SQL with `QUOTENAME()` and `sp_executesql`.
 
 Things to watch:
+* Write inline PRE_SQL in the DAG as a triple-quoted string (`"""..."""`), as in the example above, so T-SQL `"quoted identifiers"` and `'string literals'` need no escaping. SQL loaded with `read_sql()` needs nothing extra.
 * Any `{{ }}`, `{% %}` or `{# #}` in PRE_SQL is rendered as Jinja. SQL that needs those characters literally must escape them, for example `{{ '{{' }}`, or wrap the block in `{% raw %}...{% endraw %}`.
 * Avoid Python `.format()` on PRE_SQL in the DAG. It runs when the scheduler parses the DAG file, not when the task runs, so `datetime.now()` gives the parse time and is wrong for backfills. It also requires doubling every `{` and `}` in the SQL, which clashes with Jinja.
 * Jinja inserts values as plain text. Use only Airflow-provided values (dates, params set in DAG code), never free-text user input.
