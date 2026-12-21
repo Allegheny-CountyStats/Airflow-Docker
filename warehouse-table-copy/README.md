@@ -1,0 +1,70 @@
+# Warehouse Table Copy
+Copies a view or table into a table on the **same** SQL Server database. All the work runs inside SQL Server (`SELECT INTO` / `INSERT ... SELECT`), so no rows pass through the container, which makes it fast for large views (tens of millions of rows). Optional `PRE_SQL` runs first on the same session for transformations or staging.
+
+Use it instead of `inter-warehouse-transfer` when the source and target are in the same database. For copies between different servers, keep using `inter-warehouse-transfer`.
+
+Image Name: `countystats/warehouse-table-copy:1.0`
+
+## Environment Variables
+* WH_HOST, WH_DB, WH_USER, WH_PASS: Warehouse connection values*
+* SOURCE: `schema.name` of the view or table to copy, or `#temp` created by `PRE_SQL`*
+* TARGET: `schema.name` of the table to create or replace*
+* PRE_SQL: SQL run before the copy. Separate batches with a line holding only `GO`
+* PRE_SQL_TRANSACTION: `true` runs all PRE_SQL batches in one transaction that rolls back on error; `false` commits after each batch
+  * Default: true
+* TARGET_MODE: what to do with an existing TARGET
+  * `drop` (default): load into `<TARGET>_new`, then drop TARGET and rename `_new` in one transaction. Readers see the old copy until the swap.
+  * `truncate`: `TRUNCATE` and reload TARGET in one transaction. This keeps the existing indexes, table-level grants and dependent objects, but the table is locked for the whole load. If TARGET doesn't exist yet, it's created as in `drop`. SOURCE and TARGET must have the same column names (the order can differ).
+* COLUMNSTORE: `true` builds a new TARGET as a clustered columnstore index: an empty table, then the index, then a parallel `INSERT ... WITH (TABLOCK)` straight into compressed rowgroups. `false` uses a single `SELECT * INTO`. Ignored when `truncate` reloads an existing table.
+  * Default: true
+* QUERY_TIMEOUT: statement timeout in seconds; 0 means none
+  * Default: 0
+
+(*) Required variable
+
+SOURCE and TARGET accept only letters, digits and underscores (`schema.name`), and the script quotes them as `[schema].[name]`.
+
+The log shows step names, row counts and durations. It never shows row data, connection values or the PRE_SQL text (each batch is identified by a short hash). The script exits 1 on any failure.
+
+## Notes
+* DockerOperator renders `environment` with Jinja, so PRE_SQL must not contain `{{` or `{%`.
+* PRE_SQL runs with the Airflow login's rights. Set it only from DAG code.
+* Identity columns are loaded with `SET IDENTITY_INSERT`. `rowversion`/`timestamp` columns in SOURCE aren't supported.
+* `truncate` fails if TARGET is referenced by a foreign key or a schema-bound view.
+
+## DBA prerequisites
+* SQL Server 2016+ (compat level 130+) for the parallel `TABLOCK` insert into a columnstore index. 2017+ if a column is `varchar(max)`/`nvarchar(max)` and COLUMNSTORE is on.
+* The login needs `CREATE TABLE`, `ALTER` on the TARGET schema, `SELECT` on SOURCE, and whatever PRE_SQL touches.
+* `drop` mode loses table-level grants on TARGET at each swap. Grant readers access on the schema, or use `truncate`.
+
+## Dag Example
+```
+wh_connection = BaseHook.get_connection("data_warehouse")
+...
+transfer_HR_PaymentHistory = DockerOperator(
+        task_id='transfer_HR_PaymentHistory',
+        image='countystats/warehouse-table-copy:1.0',
+        api_version=Variable.get("docker_api_version"),
+        auto_remove='force',
+        execution_timeout=timedelta(minutes=60),
+        environment={
+            'SOURCE': 'Reporting.HumanResources_JDE_EmployeePaymentHistory_V',
+            'TARGET': 'HR.HumanResources_JDE_EmployeePaymentHistory_V_C',
+            'WH_HOST': wh_connection.host,
+            'WH_DB': wh_connection.schema,
+            'WH_USER': wh_connection.login,
+            'WH_PASS': wh_connection.password
+        },
+        docker_url='unix://var/run/docker.sock',
+        network_mode="bridge"
+    )
+```
+For a transformation before the copy, add `'PRE_SQL': read_sql('my_transform.sql')`. A `#temp` table built there can be the SOURCE.
+
+## Tests
+Offline (pyodbc is replaced by a fake connection). From this folder:
+```
+pip install -r requirements-test.txt
+python -m pytest
+```
+`tests/test_warehouse_table_copy.py` covers the identifier checks, PRE_SQL batching, transactions and rollback, columnstore load order, the drop swap, truncate mode, identity columns, and keeping secrets and PRE_SQL text out of the log.
