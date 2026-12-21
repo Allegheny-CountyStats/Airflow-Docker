@@ -6,7 +6,7 @@ from warehouse_table_copy import main, split_batches
 
 # --- configuration -----------------------------------------------------------
 
-@pytest.mark.parametrize("value", ["HR.x;DROP TABLE y", "x", "a.b.c", "HR.[x]", "HR.x y"])
+@pytest.mark.parametrize("value", ["HR.x;DROP TABLE y", "x", "a.b.c.d", "Db..x", ".HR.x", "HR.[x]", "HR.x y", "Db;x.HR.y"])
 def test_rejects_unsafe_identifiers(db, env, capsys, value):
     # Guards against SQL injection through SOURCE/TARGET names
     env["TARGET"] = value
@@ -19,6 +19,60 @@ def test_rejects_same_source_and_target(db, env):
     env["TARGET"] = "reporting.sample_v"
     assert main(env) == 1
     assert db.connect_calls == 0
+
+
+def test_rejects_same_object_with_and_without_database(db, env):
+    # WH_DB is FakeDb, so FakeDb.Reporting.Sample_V is the SOURCE itself
+    env["TARGET"] = "fakedb.Reporting.Sample_V"
+    assert main(env) == 1
+    assert db.connect_calls == 0
+
+
+def test_same_name_in_other_database_allowed(db, env):
+    env["TARGET"] = "OtherDb.Reporting.Sample_V"
+    db.columns["[OtherDb].[Reporting].[Sample_V_new]"] = [("PayDate", False), ("Amount", False)]
+    assert main(env) == 0
+
+
+def test_cross_database_drop(db, env):
+    # Copies across databases on one instance: three-part names everywhere except sp_rename,
+    # which only works in its own database and takes a two-part name
+    env["SOURCE"] = "SrcDb.Reporting.Sample_V"
+    env["TARGET"] = "HrDb.HR.Sample_C"
+    db.objects["[SrcDb].[Reporting].[Sample_V]"] = True
+    db.columns["[HrDb].[HR].[Sample_C_new]"] = [("PayDate", False), ("Amount", False)]
+    assert main(env) == 0
+    assert ("execute", "SELECT OBJECT_ID(?)", ("[SrcDb].[Reporting].[Sample_V]",)) in db.events
+    assert ("execute", "SELECT OBJECT_ID(?, ?)", ("[HrDb].[HR].[Sample_C]", "U")) in db.events
+    assert db.ran("DROP TABLE IF EXISTS [HrDb].[HR].[Sample_C_new];")
+    assert db.ran("SELECT * INTO [HrDb].[HR].[Sample_C_new] FROM [SrcDb].[Reporting].[Sample_V] WHERE 1 = 0")
+    assert db.ran("CREATE CLUSTERED COLUMNSTORE INDEX [CCI_Sample_C] ON [HrDb].[HR].[Sample_C_new]")
+    assert db.ran("FROM [HrDb].sys.columns")
+    assert db.ran("INSERT INTO [HrDb].[HR].[Sample_C_new] WITH (TABLOCK) ([PayDate], [Amount]) "
+                  "SELECT [PayDate], [Amount] FROM [SrcDb].[Reporting].[Sample_V];")
+    assert db.ran("DROP TABLE IF EXISTS [HrDb].[HR].[Sample_C];")
+    rename = db.index("sp_rename")
+    assert db.events[rename][1] == "EXEC [HrDb].sys.sp_rename ?, ?;"
+    assert db.events[rename][2] == ("[HR].[Sample_C_new]", "Sample_C")
+    assert db.ran("SELECT COUNT_BIG(*) FROM [HrDb].[HR].[Sample_C];")
+
+
+def test_cross_database_truncate(db, env):
+    # Column checks must read each database's own catalog, not the connection's
+    env["SOURCE"] = "SrcDb.Reporting.Sample_V"
+    env["TARGET"] = "HrDb.HR.Sample_C"
+    env["TARGET_MODE"] = "truncate"
+    db.objects["[SrcDb].[Reporting].[Sample_V]"] = True
+    db.objects["[HrDb].[HR].[Sample_C]"] = True
+    db.columns["[SrcDb].[Reporting].[Sample_V]"] = [("PayDate", False), ("Amount", False)]
+    db.columns["[HrDb].[HR].[Sample_C]"] = [("PayDate", False), ("Amount", False)]
+    assert main(env) == 0
+    assert ("execute", "SELECT name, is_identity FROM [HrDb].sys.columns WHERE object_id = OBJECT_ID(?) "
+            "ORDER BY column_id", ("[HrDb].[HR].[Sample_C]",)) in db.events
+    assert ("execute", "SELECT name, is_identity FROM [SrcDb].sys.columns WHERE object_id = OBJECT_ID(?) "
+            "ORDER BY column_id", ("[SrcDb].[Reporting].[Sample_V]",)) in db.events
+    assert db.ran("TRUNCATE TABLE [HrDb].[HR].[Sample_C];")
+    assert db.ran("INSERT INTO [HrDb].[HR].[Sample_C] WITH (TABLOCK)")
 
 
 def test_allows_temp_source(db, env):

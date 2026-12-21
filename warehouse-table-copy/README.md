@@ -7,8 +7,9 @@ Image Name: `countystats/warehouse-table-copy:1.0`
 
 ## Environment Variables
 * WH_HOST, WH_DB, WH_USER, WH_PASS: Warehouse connection values*
-* SOURCE: `schema.name` of the view or table to copy, or `#temp` created by `PRE_SQL`*
-* TARGET: `schema.name` of the table to create or replace*
+* SOURCE: `[database.]schema.name` of the view or table to copy, or `#temp` created by `PRE_SQL`*
+* TARGET: `[database.]schema.name` of the table to create or replace*
+  * Without the database part, names refer to WH_DB. With it, SOURCE and TARGET can be in different databases on the **same** instance; the copy still runs on the server.
 * PRE_SQL: SQL run before the copy. Separate batches with a line holding only `GO`
 * PRE_SQL_TRANSACTION: `true` runs all PRE_SQL batches in one transaction that rolls back on error; `false` commits after each batch
   * Default: true
@@ -22,7 +23,14 @@ Image Name: `countystats/warehouse-table-copy:1.0`
 
 (*) Required variable
 
-SOURCE and TARGET accept only letters, digits and underscores (`schema.name`), and the script quotes them as `[schema].[name]`.
+SOURCE and TARGET accept only letters, digits and underscores in each part, and the script quotes them as `[database].[schema].[name]`.
+
+## Copying across databases
+* Use three-part names, for example `'SOURCE': 'DataWarehouse.Reporting.Sample_V'` and `'TARGET': 'OtherDb.HR.Sample_C'`. The WH_* connection can point at either database.
+* Both databases must be on the same SQL Server instance. Use `inter-warehouse-transfer` for copies between servers.
+* The login needs a user in both databases: `SELECT` on SOURCE, and `CREATE TABLE` plus `ALTER` on the TARGET schema.
+* Minimal logging depends on the TARGET database's recovery model.
+* A `#temp` SOURCE always lives in `tempdb` and works with a TARGET in any database.
 
 The log shows step names, row counts and durations. It never shows row data, connection values or the PRE_SQL text (each batch is identified by a short hash). The script exits 1 on any failure.
 
@@ -86,4 +94,4 @@ Offline (pyodbc is replaced by a fake connection). From this folder:
 pip install -r requirements-test.txt
 python -m pytest
 ```
-`tests/test_warehouse_table_copy.py` covers the identifier checks, PRE_SQL batching, transactions and rollback, columnstore load order, the drop swap, truncate mode, identity columns, and keeping secrets and PRE_SQL text out of the log.
+`tests/test_warehouse_table_copy.py` covers the identifier checks, copies across databases, PRE_SQL batching, transactions and rollback, columnstore load order, the drop swap, truncate mode, identity columns, and keeping secrets and PRE_SQL text out of the log.

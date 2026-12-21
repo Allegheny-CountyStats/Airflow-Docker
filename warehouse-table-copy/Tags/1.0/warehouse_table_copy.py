@@ -12,7 +12,8 @@ import time
 
 import pyodbc
 
-NAME_RE = re.compile(r"^([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)$")
+# [database.]schema.name; the database part allows copies across databases on the same instance
+NAME_RE = re.compile(r"^(?:([A-Za-z0-9_]+)\.)?([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)$")
 TEMP_RE = re.compile(r"^#[A-Za-z0-9_]+$")
 GO_RE = re.compile(r"^[ \t]*GO[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 TARGET_MODES = ("drop", "truncate")
@@ -42,13 +43,17 @@ def parse_bool(env, var, default):
 def parse_name(env, var, allow_temp=False):
     value = env.get(var, "").strip()
     if allow_temp and TEMP_RE.match(value):
-        return {"sql": value, "lookup": f"tempdb..{value}", "schema": None, "name": value, "temp": True}
+        return {"sql": value, "lookup": f"tempdb..{value}", "catalog": "tempdb.sys.columns",
+                "prefix": "", "database": "tempdb", "schema": None, "name": value}
     match = NAME_RE.match(value)
     if not match:
-        allowed = "schema.name or #temp" if allow_temp else "schema.name"
+        allowed = "[database.]schema.name or #temp" if allow_temp else "[database.]schema.name"
         raise ConfigError(f"{var} must be {allowed} (letters, digits, underscores)")
-    schema, name = match.groups()
-    return {"sql": f"[{schema}].[{name}]", "lookup": f"[{schema}].[{name}]", "schema": schema, "name": name, "temp": False}
+    database, schema, name = match.groups()
+    prefix = f"[{database}]." if database else ""
+    sql = f"{prefix}[{schema}].[{name}]"
+    return {"sql": sql, "lookup": sql, "catalog": f"{prefix}sys.columns",
+            "prefix": prefix, "database": database or env["WH_DB"], "schema": schema, "name": name}
 
 
 def parse_config(env):
@@ -60,7 +65,11 @@ def parse_config(env):
     target = parse_name(env, "TARGET")
     if len(target["name"]) > MAX_TARGET_NAME:
         raise ConfigError(f"TARGET table name must be at most {MAX_TARGET_NAME} characters")
-    if source["sql"].lower() == target["sql"].lower():
+    # Compare with the connection's database filled in, so Reporting.X and DataWarehouse.Reporting.X match
+    def identity(ref):
+        return tuple(str(ref[part]).lower() for part in ("database", "schema", "name"))
+
+    if identity(source) == identity(target):
         raise ConfigError("SOURCE and TARGET must be different objects")
 
     target_mode = env.get("TARGET_MODE", "drop").strip().lower() or "drop"
@@ -132,9 +141,8 @@ def object_exists(cursor, lookup, object_type=None):
 
 
 def columns(cursor, ref):
-    catalog = "tempdb.sys.columns" if ref["temp"] else "sys.columns"
     cursor.execute(
-        f"SELECT name, is_identity FROM {catalog} WHERE object_id = OBJECT_ID(?) ORDER BY column_id",
+        f"SELECT name, is_identity FROM {ref['catalog']} WHERE object_id = OBJECT_ID(?) ORDER BY column_id",
         ref["lookup"],
     )
     return [(row[0], bool(row[1])) for row in cursor.fetchall()]
@@ -164,8 +172,9 @@ def load_drop(conn, cursor, config):
     source_sql = config["source"]["sql"]
     target = config["target"]
     new_name = f"{target['name']}_new"
-    new_sql = f"[{target['schema']}].[{new_name}]"
-    new_ref = {"lookup": new_sql, "temp": False}
+    new_local = f"[{target['schema']}].[{new_name}]"
+    new_sql = f"{target['prefix']}{new_local}"
+    new_ref = {"lookup": new_sql, "catalog": target["catalog"]}
 
     run_step(cursor, "drop leftover _new", f"DROP TABLE IF EXISTS {new_sql};")
     conn.commit()
@@ -183,7 +192,8 @@ def load_drop(conn, cursor, config):
 
     # Swap in one transaction: readers see the old table until the commit
     run_step(cursor, "drop old target", f"DROP TABLE IF EXISTS {target['sql']};")
-    run_step(cursor, "rename _new to target", "EXEC sp_rename ?, ?;", new_sql, target["name"])
+    # sp_rename works only in the current database, so call the target database's copy with a two-part name
+    run_step(cursor, "rename _new to target", f"EXEC {target['prefix']}sys.sp_rename ?, ?;", new_local, target["name"])
     conn.commit()
 
 
