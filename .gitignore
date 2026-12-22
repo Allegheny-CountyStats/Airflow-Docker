@@ -39,3 +39,5 @@ render-quarto/quarto-1.6.40-linux-amd64.deb
 render-quarto/CountyStatKPI-1.0.8.tar.gz
 *.pypirc
 *.hyper
+# internal runbooks (hostnames, server details); keep local, this repo is public
+maintenance/*Runbook*.md

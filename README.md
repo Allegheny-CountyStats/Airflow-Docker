@@ -37,3 +37,4 @@ Note that many of the default environmental variables are only applicable for in
 
 # Other:
 * migration: Simple R script for transferring a table from Development to Production or vice-versa.
+* [maintenance/docker-volume-cleanup](maintenance/docker-volume-cleanup): Batched removal of orphaned anonymous Docker volumes left by DockerOperator tasks, plus a daily prune cron line.
